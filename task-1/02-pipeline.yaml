@@ -1,0 +1,68 @@
+# Task 1 — CI/CD pipeline (GitHub Actions style; adapt to CodePipeline/Jenkins as needed)
+# Design artifact only — not run against a live account.
+
+name: placement-portal-deploy
+
+on:
+  push:
+    branches: [main]
+
+env:
+  ECR_REPOSITORY: placement-portal-api
+  ECS_CLUSTER: placement-portal-cluster
+  ECS_SERVICE_STAGING: placement-portal-staging
+  ECS_SERVICE_PROD: placement-portal-prod
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run unit + integration tests
+        run: ./scripts/run_tests.sh   # pipeline stops here on failure
+
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image
+        run: docker build -t $ECR_REPOSITORY:${{ github.sha }} .
+      - name: Push image to ECR
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
+          docker tag $ECR_REPOSITORY:${{ github.sha }} $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
+
+  deploy-staging:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy image to Staging ECS service
+        run: ./scripts/ecs_deploy.sh $ECS_SERVICE_STAGING ${{ needs.build-and-push.outputs.image_tag }}
+      - name: Run smoke tests against Staging   # PSEUDOCODE / UNTESTED
+        run: ./scripts/smoke_test.sh https://staging.portal.college.edu
+
+  deploy-production:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Register new task definition revision
+        run: ./scripts/register_task_def.sh ${{ needs.build-and-push.outputs.image_tag }}
+      - name: Rolling deploy to Production ECS service
+        run: ./scripts/ecs_deploy.sh $ECS_SERVICE_PROD ${{ needs.build-and-push.outputs.image_tag }}
+      - name: Wait for ALB target health check
+        id: health
+        run: ./scripts/wait_for_healthy_targets.sh $ECS_SERVICE_PROD
+        continue-on-error: true
+      - name: Rollback on failed health check   # PSEUDOCODE / UNTESTED
+        if: steps.health.outcome == 'failure'
+        run: |
+          ./scripts/ecs_rollback.sh $ECS_SERVICE_PROD   # redeploy last-known-good task definition
+          ./scripts/notify_oncall.sh "Production deploy rolled back: ${{ github.sha }}"
+          exit 1
+      - name: Mark deploy successful
+        if: steps.health.outcome == 'success'
+        run: echo "Deployed ${{ github.sha }} to production"
